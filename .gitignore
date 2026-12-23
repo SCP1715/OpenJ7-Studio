@@ -1,0 +1,10 @@
+/build*/
+/dist/
+/*.obj
+/*.pdb
+/*.map
+*.log
+CMakeUserPresets.json
+*.user
+*.user.*
+*.autosave
