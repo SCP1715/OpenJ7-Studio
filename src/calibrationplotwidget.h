@@ -14,13 +14,15 @@ class CalibrationPlotWidget final : public QWidget {
 public:
     explicit CalibrationPlotWidget(QWidget *parent = nullptr);
 
-    void setData(int rows, int columns, QVector<qint64> values, bool editable,
-                 qint64 storageMinimum, qint64 storageMaximum,
-                 std::function<void(int, qint64)> valueChanged,
+    void setData(int rows, int columns, QVector<double> values, bool editable,
+                 double displayMinimum, double displayMaximum,
+                 std::function<void(int, double)> valueChanged,
                  QString xAxisLabel = {}, QString yAxisLabel = {},
-                 QString valueAxisLabel = {});
+                 QString valueAxisLabel = {},
+                 QVector<double> xAxisValues = {},
+                 QVector<double> yAxisValues = {});
     void setSelectionChanged(std::function<void(QVector<int>)> selectionChanged);
-    void setPointDoubleClicked(std::function<void(int, qint64)> pointDoubleClicked);
+    void setPointDoubleClicked(std::function<void(int, double)> pointDoubleClicked);
     void setSelectedIndices(QVector<int> indices);
     void setThreeDimensional(bool enabled);
     void setSliceIndex(int row);
@@ -40,22 +42,26 @@ private:
     void selectPoint(int index, bool additive);
     void selectIndices(QVector<int> indices, bool additive);
     void editPointAt(const QPoint &position);
-    QPointF vectorPoint(int index, qint64 value) const;
+    QPointF vectorPoint(int index, double value) const;
+    qreal axisFraction(int index, int count,
+                       const QVector<double> &coordinates) const;
+    QString axisTickLabel(int index, int count,
+                          const QVector<double> &coordinates) const;
 
     int rows_ = 1;
     int columns_ = 1;
-    QVector<qint64> values_;
+    QVector<double> values_;
     QVector<QPointF> pointPositions_;
     QVector<int> selectedIndices_;
     QRubberBand *selectionRubberBand_ = nullptr;
     bool editable_ = false;
-    qint64 storageMinimum_ = 0;
-    qint64 storageMaximum_ = 255;
-    qint64 displayMinimum_ = 0;
-    qint64 displayMaximum_ = 1;
+    double displayMinimum_ = 0.0;
+    double displayMaximum_ = 1.0;
     QString xAxisLabel_;
     QString yAxisLabel_;
     QString valueAxisLabel_;
+    QVector<double> xAxisValues_;
+    QVector<double> yAxisValues_;
     QPoint lastMousePosition_;
     QPoint pressPosition_;
     qreal azimuthDegrees_ = -35.0;
@@ -68,7 +74,7 @@ private:
     bool draggingPoint_ = false;
     bool selectingRectangle_ = false;
     bool rectangleSelectionAdditive_ = false;
-    std::function<void(int, qint64)> valueChanged_;
+    std::function<void(int, double)> valueChanged_;
     std::function<void(QVector<int>)> selectionChanged_;
-    std::function<void(int, qint64)> pointDoubleClicked_;
+    std::function<void(int, double)> pointDoubleClicked_;
 };

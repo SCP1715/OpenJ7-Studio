@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/openj7">
+        <file alias="studio-icon.png">../assets/openj7-studio-oj7-icon.png</file>
+    </qresource>
+</RCC>

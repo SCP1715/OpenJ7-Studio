@@ -44,12 +44,14 @@ CalibrationPlotWidget::CalibrationPlotWidget(QWidget *parent)
     selectionRubberBand_ = new QRubberBand(QRubberBand::Rectangle, this);
 }
 
-void CalibrationPlotWidget::setData(int rows, int columns, QVector<qint64> values,
-                                    bool editable, qint64 storageMinimum,
-                                    qint64 storageMaximum,
-                                    std::function<void(int, qint64)> valueChanged,
+void CalibrationPlotWidget::setData(int rows, int columns, QVector<double> values,
+                                    bool editable, double displayMinimum,
+                                    double displayMaximum,
+                                    std::function<void(int, double)> valueChanged,
                                     QString xAxisLabel, QString yAxisLabel,
-                                    QString valueAxisLabel)
+                                    QString valueAxisLabel,
+                                    QVector<double> xAxisValues,
+                                    QVector<double> yAxisValues)
 {
     const int newRows = qMax(1, rows);
     const int newColumns = qMax(1, columns);
@@ -60,25 +62,30 @@ void CalibrationPlotWidget::setData(int rows, int columns, QVector<qint64> value
     sliceIndex_ = qBound(0, sliceIndex_, rows_ - 1);
     values_ = std::move(values);
     editable_ = editable;
-    storageMinimum_ = storageMinimum;
-    storageMaximum_ = storageMaximum;
+    displayMinimum_ = displayMinimum;
+    displayMaximum_ = displayMaximum;
     valueChanged_ = std::move(valueChanged);
     xAxisLabel_ = std::move(xAxisLabel);
     yAxisLabel_ = std::move(yAxisLabel);
     valueAxisLabel_ = std::move(valueAxisLabel);
+    xAxisValues_ = xAxisValues.size() == columns_ ? std::move(xAxisValues)
+                                                   : QVector<double>{};
+    yAxisValues_ = yAxisValues.size() == rows_ ? std::move(yAxisValues)
+                                                : QVector<double>{};
 
     if (values_.isEmpty()) {
-        displayMinimum_ = 0;
-        displayMaximum_ = 1;
+        displayMinimum_ = 0.0;
+        displayMaximum_ = 1.0;
     } else {
         const auto bounds = std::minmax_element(values_.cbegin(), values_.cend());
-        displayMinimum_ = *bounds.first;
-        displayMaximum_ = *bounds.second;
+        const double dataMinimum = *bounds.first;
+        const double dataMaximum = *bounds.second;
+        if (displayMinimum_ >= displayMaximum_) {
+            displayMinimum_ = dataMinimum;
+            displayMaximum_ = dataMaximum;
+        }
         if (displayMinimum_ == displayMaximum_) {
-            --displayMinimum_;
-            ++displayMaximum_;
-        } else {
-            const qint64 padding = qMax<qint64>(1, (displayMaximum_ - displayMinimum_) / 10);
+            const double padding = qMax(1.0, std::abs(displayMinimum_) * 0.1);
             displayMinimum_ -= padding;
             displayMaximum_ += padding;
         }
@@ -105,7 +112,7 @@ void CalibrationPlotWidget::setSelectionChanged(
 }
 
 void CalibrationPlotWidget::setPointDoubleClicked(
-    std::function<void(int, qint64)> pointDoubleClicked)
+    std::function<void(int, double)> pointDoubleClicked)
 {
     pointDoubleClicked_ = std::move(pointDoubleClicked);
 }
@@ -192,28 +199,30 @@ void CalibrationPlotWidget::paintEvent(QPaintEvent *)
         }
 
         painter.setPen(Qt::black);
-        const qint64 valueSpan = displayMaximum_ - displayMinimum_;
+        const double valueSpan = displayMaximum_ - displayMinimum_;
         for (int tick = 0; tick <= 10; ++tick) {
             const qreal fraction = tick / 10.0;
             const qreal y = area.top() + area.height() * fraction;
-            const qint64 value = displayMaximum_ - qRound64(valueSpan * fraction);
+            const double value = displayMaximum_ - valueSpan * fraction;
             painter.drawText(QRectF(3, y - 9, area.left() - 9, 18), Qt::AlignRight,
-                             QString::number(value));
+                             QString::number(value, 'g', 6));
         }
 
         const int xTickCount = qMin(11, pointCount);
         for (int tick = 0; tick < xTickCount; ++tick) {
             const int index = xTickCount == 1 ? 0
                 : qRound(tick * (pointCount - 1) / qreal(xTickCount - 1));
-            const qreal x = area.left() + area.width() * index
-                / qMax(1, pointCount - 1);
+            const qreal x = area.left()
+                + area.width() * axisFraction(index, columns_, xAxisValues_);
             painter.drawText(QRectF(x - 22, area.bottom() + 4, 44, 16), Qt::AlignCenter,
-                             QString::number(index));
+                             axisTickLabel(index, columns_, xAxisValues_));
         }
-        const QString xLabel = xAxisLabel_.isEmpty()
+        QString xLabel = xAxisLabel_.isEmpty()
             ? QStringLiteral("Номер точки") : xAxisLabel_.simplified();
+        if (xAxisValues_.size() != columns_ && !xAxisLabel_.isEmpty())
+            xLabel += QStringLiteral(" · номер точки");
         painter.drawText(QRectF(area.left(), area.bottom() + 23, area.width(), 20),
-                         Qt::AlignCenter, xLabel + QStringLiteral(" · номер точки"));
+                         Qt::AlignCenter, xLabel);
         painter.save();
         painter.translate(16, area.center().y());
         painter.rotate(-90);
@@ -222,9 +231,15 @@ void CalibrationPlotWidget::paintEvent(QPaintEvent *)
                              ? QStringLiteral("Значение BIN") : valueAxisLabel_);
         painter.restore();
         if (rows_ > 1) {
-            const QString sliceName = yAxisLabel_.isEmpty()
-                ? QStringLiteral("Срез %1").arg(sliceIndex_)
-                : QStringLiteral("%1 · срез %2").arg(yAxisLabel_).arg(sliceIndex_);
+            const QString sliceName = yAxisValues_.size() == rows_
+                ? QStringLiteral("%1 = %2").arg(yAxisLabel_.isEmpty()
+                                                    ? QStringLiteral("Y")
+                                                    : yAxisLabel_)
+                      .arg(axisTickLabel(sliceIndex_, rows_, yAxisValues_))
+                : (yAxisLabel_.isEmpty()
+                       ? QStringLiteral("Срез %1").arg(sliceIndex_)
+                       : QStringLiteral("%1 · номер точки %2")
+                             .arg(yAxisLabel_).arg(sliceIndex_));
             painter.drawText(QRectF(0, 0, width(), 20), Qt::AlignCenter, sliceName);
         }
 
@@ -259,7 +274,7 @@ void CalibrationPlotWidget::paintEvent(QPaintEvent *)
                 painter.setPen(QColor(165, 35, 35));
                 painter.drawText(QRectF(point.x() - 23, point.y() - 20, 46, 16),
                                  Qt::AlignCenter,
-                                 QString::number(values_.at(rowOffset + index)));
+                                 QString::number(values_.at(rowOffset + index), 'g', 6));
             }
         }
         bool sameRow = true;
@@ -348,13 +363,13 @@ void CalibrationPlotWidget::paintEvent(QPaintEvent *)
         return project(xPart, yPart, 0.0).depth;
     };
 
-    const qreal valueRange = qMax<qreal>(1.0, displayMaximum_ - displayMinimum_);
-    const auto normalized = [this, valueRange](qint64 value) {
+    const qreal valueRange = qMax<qreal>(1e-12, displayMaximum_ - displayMinimum_);
+    const auto normalized = [this, valueRange](double value) {
         return qBound(0.0, (static_cast<qreal>(value) - displayMinimum_) / valueRange, 1.0);
     };
     const auto pointFor = [&](int row, int column) {
-        const qreal xPart = column / static_cast<qreal>(columns_ - 1);
-        const qreal yPart = row / static_cast<qreal>(rows_ - 1);
+        const qreal xPart = axisFraction(column, columns_, xAxisValues_);
+        const qreal yPart = axisFraction(row, rows_, yAxisValues_);
         const int index = row * columns_ + column;
         const qreal zPart = index < values_.size() ? normalized(values_.at(index)) : 0.0;
         return screenPoint(xPart, yPart, zPart);
@@ -388,16 +403,17 @@ void CalibrationPlotWidget::paintEvent(QPaintEvent *)
             const int d = a + columns_;
             if (c >= values_.size())
                 continue;
-            const qreal depth = (project(column / qreal(columns_ - 1), row / qreal(rows_ - 1),
+            const qreal depth = (project(axisFraction(column, columns_, xAxisValues_),
+                                         axisFraction(row, rows_, yAxisValues_),
                                          normalized(values_.at(a))).depth
-                                 + project((column + 1) / qreal(columns_ - 1),
-                                           row / qreal(rows_ - 1),
+                                 + project(axisFraction(column + 1, columns_, xAxisValues_),
+                                           axisFraction(row, rows_, yAxisValues_),
                                            normalized(values_.at(b))).depth
-                                 + project((column + 1) / qreal(columns_ - 1),
-                                           (row + 1) / qreal(rows_ - 1),
+                                 + project(axisFraction(column + 1, columns_, xAxisValues_),
+                                           axisFraction(row + 1, rows_, yAxisValues_),
                                            normalized(values_.at(c))).depth
-                                 + project(column / qreal(columns_ - 1),
-                                           (row + 1) / qreal(rows_ - 1),
+                                 + project(axisFraction(column, columns_, xAxisValues_),
+                                           axisFraction(row + 1, rows_, yAxisValues_),
                                            normalized(values_.at(d))).depth) * 0.25;
             cells.append({row, column, depth});
         }
@@ -504,35 +520,39 @@ void CalibrationPlotWidget::paintEvent(QPaintEvent *)
     const int xTicks = tickCount(columns_);
     for (int tick = 0; tick < xTicks; ++tick) {
         const int index = qRound(tick * (columns_ - 1) / qreal(xTicks - 1));
-        const qreal part = index / qreal(columns_ - 1);
+        const qreal part = axisFraction(index, columns_, xAxisValues_);
         const QPointF point = screenPoint(part, frontY, 0.0);
         painter.drawLine(point, point + QPointF(0, 5));
         painter.drawText(QRectF(point.x() - 20, point.y() + 4, 40, 16), Qt::AlignCenter,
-                         QString::number(index));
+                         axisTickLabel(index, columns_, xAxisValues_));
     }
     const int yTicks = tickCount(rows_);
     for (int tick = 0; tick < yTicks; ++tick) {
         const int index = qRound(tick * (rows_ - 1) / qreal(yTicks - 1));
-        const qreal part = index / qreal(rows_ - 1);
+        const qreal part = axisFraction(index, rows_, yAxisValues_);
         const QPointF point = screenPoint(frontX, part, 0.0);
         painter.drawLine(point, point + QPointF(-5, 0));
         painter.drawText(QRectF(point.x() - 41, point.y() - 8, 34, 16), Qt::AlignRight,
-                         QString::number(index));
+                         axisTickLabel(index, rows_, yAxisValues_));
     }
     for (int tick = 0; tick <= 8; ++tick) {
         const qreal part = tick / 8.0;
         const QPointF point = screenPoint(zAxisX, zAxisY, part);
-        const qint64 value = qRound64(displayMinimum_
-                                      + part * (displayMaximum_ - displayMinimum_));
+        const double value = displayMinimum_
+            + part * (displayMaximum_ - displayMinimum_);
         painter.drawLine(point, point + QPointF(-5, 0));
         painter.drawText(QRectF(point.x() - 52, point.y() - 8, 43, 16), Qt::AlignRight,
-                         QString::number(value));
+                         QString::number(value, 'g', 6));
     }
 
-    const QString xLabel = xAxisLabel_.isEmpty()
+    QString xLabel = xAxisLabel_.isEmpty()
         ? QStringLiteral("Столбцы") : xAxisLabel_.simplified();
-    const QString yLabel = yAxisLabel_.isEmpty()
+    QString yLabel = yAxisLabel_.isEmpty()
         ? QStringLiteral("Строки") : yAxisLabel_.simplified();
+    if (xAxisValues_.size() != columns_ && !xAxisLabel_.isEmpty())
+        xLabel += QStringLiteral(" · номер точки");
+    if (yAxisValues_.size() != rows_ && !yAxisLabel_.isEmpty())
+        yLabel += QStringLiteral(" · номер точки");
     const QString zLabel = valueAxisLabel_.isEmpty()
         ? QStringLiteral("Значение BIN") : valueAxisLabel_.simplified();
     painter.setPen(Qt::black);
@@ -739,20 +759,49 @@ void CalibrationPlotWidget::editPointAt(const QPoint &position)
     if (!area.contains(position))
         return;
     const qreal y = qBound<qreal>(0.0, (position.y() - area.top()) / area.height(), 1.0);
-    const qint64 value = qBound(storageMinimum_,
-                                qRound64(displayMaximum_ - y * (displayMaximum_ - displayMinimum_)),
-                                storageMaximum_);
+    const double value = qBound(displayMinimum_,
+                                displayMaximum_ - y * (displayMaximum_ - displayMinimum_),
+                                displayMaximum_);
     if (values_.at(pressedPointIndex_) != value)
         valueChanged_(pressedPointIndex_, value);
 }
 
-QPointF CalibrationPlotWidget::vectorPoint(int index, qint64 value) const
+QPointF CalibrationPlotWidget::vectorPoint(int index, double value) const
 {
     const QRectF area = QRectF(rect()).adjusted(68, 18, -18, -70);
     const qreal x = columns_ <= 1 ? area.center().x()
-        : area.left() + area.width() * index / static_cast<qreal>(columns_ - 1);
+        : area.left() + area.width() * axisFraction(index, columns_, xAxisValues_);
     const double span = static_cast<double>(displayMaximum_ - displayMinimum_);
     const qreal normalized = span == 0.0 ? 0.5
         : qBound(0.0, (static_cast<double>(value) - displayMinimum_) / span, 1.0);
     return QPointF(x, area.bottom() - area.height() * normalized);
+}
+
+qreal CalibrationPlotWidget::axisFraction(
+    int index, int count, const QVector<double> &coordinates) const
+{
+    if (count <= 1)
+        return 0.5;
+    if (coordinates.size() == count) {
+        const double first = coordinates.first();
+        const double last = coordinates.last();
+        const double span = last - first;
+        if (std::isfinite(first) && std::isfinite(last) && span != 0.0) {
+            const double fraction = (coordinates.at(qBound(0, index, count - 1))
+                                     - first) / span;
+            if (std::isfinite(fraction))
+                return qBound(0.0, fraction, 1.0);
+        }
+    }
+    return qBound(0.0, index / static_cast<qreal>(count - 1), 1.0);
+}
+
+QString CalibrationPlotWidget::axisTickLabel(
+    int index, int count, const QVector<double> &coordinates) const
+{
+    const int safeIndex = qBound(0, index, qMax(0, count - 1));
+    if (coordinates.size() == count
+        && std::isfinite(coordinates.at(safeIndex)))
+        return QString::number(coordinates.at(safeIndex), 'g', 6);
+    return QString::number(safeIndex);
 }

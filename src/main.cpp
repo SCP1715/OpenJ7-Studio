@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 
 #include <QApplication>
+#include <QIcon>
 #include <memory>
 
 #ifdef _WIN32
@@ -48,6 +49,7 @@ int main(int argc, char *argv[])
     auto application = std::make_unique<QApplication>(argc, argv);
     QApplication::setApplicationName(QStringLiteral("OpenJ7 Studio"));
     QApplication::setOrganizationName(QStringLiteral("OpenJ7"));
+    application->setWindowIcon(QIcon(QStringLiteral(":/openj7/studio-icon.png")));
 
     auto window = std::make_unique<MainWindow>();
     window->show();

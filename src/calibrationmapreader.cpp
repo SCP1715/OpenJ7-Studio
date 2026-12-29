@@ -1,8 +1,14 @@
 #include "calibrationmapreader.h"
 
+#include <QtEndian>
+#include <QCryptographicHash>
 #include <QFile>
+#include <QHash>
 #include <QRegularExpression>
 #include <QTextCodec>
+
+#include <cmath>
+#include <cstring>
 
 namespace openj7 {
 namespace {
@@ -27,6 +33,166 @@ quint32 readU32(const QByteArray &data, int offset)
         | (static_cast<quint32>(byteAt(data, offset + 1)) << 8)
         | (static_cast<quint32>(byteAt(data, offset + 2)) << 16)
         | (static_cast<quint32>(byteAt(data, offset + 3)) << 24);
+}
+
+bool readF64(const QByteArray &data, int offset, double *value)
+{
+    if (!value || offset < 0 || offset > data.size() - static_cast<int>(sizeof(quint64)))
+        return false;
+    const auto *source = reinterpret_cast<const uchar *>(data.constData() + offset);
+    const quint64 bits = qFromLittleEndian<quint64>(source);
+    std::memcpy(value, &bits, sizeof(bits));
+    return std::isfinite(*value);
+}
+
+QVector<double> uniformAxis(double start, double end, int count)
+{
+    if (count <= 0 || count > 255 || !std::isfinite(start) || !std::isfinite(end)
+        || (count > 1 && start == end))
+        return {};
+    QVector<double> values;
+    values.reserve(count);
+    const double step = count <= 1 ? 0.0 : (end - start) / (count - 1);
+    for (int index = 0; index < count; ++index)
+        values.append(start + step * index);
+    return values;
+}
+
+bool usableAxis(const QVector<double> &values, int count)
+{
+    if (count <= 0 || values.size() != count)
+        return false;
+    if (count == 1)
+        return std::isfinite(values.first());
+
+    const bool increasing = values.at(1) > values.at(0);
+    if (values.at(1) == values.at(0))
+        return false;
+    for (int index = 1; index < count; ++index) {
+        if (!std::isfinite(values.at(index))
+            || (increasing && values.at(index) <= values.at(index - 1))
+            || (!increasing && values.at(index) >= values.at(index - 1)))
+            return false;
+    }
+    return std::isfinite(values.first());
+}
+
+int rpmScaleMaximum(const QByteArray &binary)
+{
+    constexpr int address = 0x613C;
+    constexpr int count = 256;
+    if (binary.size() < address + count)
+        return 0;
+
+    const QByteArray table = binary.mid(address, count);
+    const QByteArray hash = QCryptographicHash::hash(
+        table, QCryptographicHash::Sha256).toHex().toUpper();
+    if (hash == QByteArrayLiteral("E318158BC64939A852A6CB64462C9C3667620D7CF9A97FA443F2255A9511E18B"))
+        return 7650;
+    if (hash == QByteArrayLiteral("E0033273CA6EA8EA06ED7A142CD5C7D4FEC885EBD97D7DF01BE26B72AFE677C8"))
+        return 7470;
+    if (hash == QByteArrayLiteral("6EB34C8CEA9BE46B5D7026060676D8F06CB1BE60D1867E2EF5946B7CF7D35274"))
+        return 10200;
+    return 0;
+}
+
+int axisCoordinateTarget(int index, int count)
+{
+    if (count <= 1)
+        return 0;
+    return qRound(index * 240.0 / (count - 1));
+}
+
+QVector<double> axisFromLookup(const QByteArray &lookup, int count,
+                               double maximumInput, bool rpmAxis)
+{
+    if (lookup.isEmpty() || count <= 1 || maximumInput <= 0.0)
+        return {};
+
+    QVector<double> coordinates;
+    coordinates.reserve(count);
+    for (int point = 0; point < count; ++point) {
+        const int target = rpmAxis && point == 0
+            ? 1 : axisCoordinateTarget(point, count);
+        int inputIndex = 0;
+        while (inputIndex < lookup.size()
+               && byteAt(lookup, inputIndex) < target)
+            ++inputIndex;
+        if (inputIndex >= lookup.size())
+            return {};
+        const double coordinate = point == count - 1
+            ? maximumInput
+            : maximumInput * inputIndex / (lookup.size() - 1);
+        coordinates.append(coordinate);
+    }
+    return usableAxis(coordinates, count) ? coordinates : QVector<double>{};
+}
+
+QVector<double> runtimeAxis(const QString &reference, int count,
+                            const QByteArray &binary)
+{
+    const QString handle = reference.trimmed().toUpper();
+    static const QRegularExpression rpmHandle(
+        QStringLiteral("^!(?:001|002)-613C-[0-9A-F]{2}$"));
+    if (rpmHandle.match(handle).hasMatch()) {
+        const int maximumRpm = rpmScaleMaximum(binary);
+        if (maximumRpm == 0 || binary.size() < 0x613C + 256)
+            return {};
+        return axisFromLookup(binary.mid(0x613C, 256), count,
+                              maximumRpm, true);
+    }
+
+    static const QRegularExpression throttleHandle(
+        QStringLiteral("^!006-7208$"));
+    if (throttleHandle.match(handle).hasMatch()) {
+        if (binary.size() < 0x7208 + 101)
+            return {};
+        return axisFromLookup(binary.mid(0x7208, 101), count, 100.0, false);
+    }
+
+    static const QRegularExpression quantizedLoadHandle(
+        QStringLiteral("^!(?:003|004)-(6064-6066|5EF2-5EF4)$"));
+    const auto loadMatch = quantizedLoadHandle.match(handle);
+    if (!loadMatch.hasMatch())
+        return {};
+    const int originAddress = loadMatch.captured(1) == QLatin1String("6064-6066")
+        ? 0x6064 : 0x5EF2;
+    const int stepAddress = originAddress + 2;
+    if (stepAddress >= binary.size())
+        return {};
+
+    const quint16 origin = readU16(binary, originAddress);
+    const quint8 scale = byteAt(binary, stepAddress);
+    if (scale == 0 || count <= 1)
+        return {};
+    QVector<double> coordinates;
+    coordinates.reserve(count);
+    for (int point = 0; point < count; ++point) {
+        const int target = axisCoordinateTarget(point, count);
+        const quint64 steps = target == 0 ? 0u
+            : (static_cast<quint64>(target) * 256u + scale - 1u) / scale;
+        const quint64 coordinate = static_cast<quint64>(origin) + steps * 8u;
+        if (coordinate > 0xFFFFu)
+            return {};
+        coordinates.append(static_cast<double>(coordinate));
+    }
+    return usableAxis(coordinates, count) ? coordinates : QVector<double>{};
+}
+
+bool applyConversion(double input, double scale, double offset, bool reciprocal,
+                     double numerator, double denominator, double *output)
+{
+    if (!output || !std::isfinite(input))
+        return false;
+    if (reciprocal) {
+        if (!std::isfinite(numerator) || !std::isfinite(denominator)
+            || numerator == 0.0 || denominator == 0.0)
+            return false;
+        *output = input == 0.0 ? 0.0 : numerator / (input * denominator);
+    } else {
+        *output = input * scale + offset;
+    }
+    return std::isfinite(*output);
 }
 
 bool readFixedString(const QByteArray &data, int *offset, int width, QString *value,
@@ -127,6 +293,99 @@ QString unescapeA2lString(QString value)
     return value;
 }
 
+struct ValueConversion {
+    QString unit;
+    double scale = 1.0;
+    double offset = 0.0;
+    bool reciprocal = false;
+    double numerator = 0.0;
+    double denominator = 1.0;
+    bool known = false;
+};
+
+QVector<double> readAxisCoordinates(const QString &axisBody,
+                                    const QHash<QString, ValueConversion> &methods,
+                                    QString *unit, QString *reference)
+{
+    const QRegularExpression referenceExpression(
+        QStringLiteral("\\bFIX_AXIS\\s+NO_INPUT_QUANTITY\\s+(\\S+)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const auto referenceMatch = referenceExpression.match(axisBody);
+    const QString conversionName = referenceMatch.hasMatch()
+        ? referenceMatch.captured(1) : QString();
+    const QRegularExpression handleExpression(
+        QStringLiteral("Opaque \\.j7 runtime-axis handle:\\s*(\\S+)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const auto handleMatch = handleExpression.match(axisBody);
+    if (handleMatch.hasMatch())
+        *reference = handleMatch.captured(1);
+
+    const QRegularExpression unitExpression(
+        QStringLiteral("\\bPHYS_UNIT\\s+\"((?:\\\\.|[^\"])*)\""),
+        QRegularExpression::CaseInsensitiveOption);
+    const auto unitMatch = unitExpression.match(axisBody);
+    if (unitMatch.hasMatch())
+        *unit = unescapeA2lString(unitMatch.captured(1));
+
+    const ValueConversion conversion = methods.value(conversionName);
+    if (!conversion.known)
+        return {};
+    if (unit->isEmpty())
+        *unit = conversion.unit;
+
+    QVector<double> coordinates;
+    const QRegularExpression distributedExpression(
+        QStringLiteral("\\bFIX_AXIS_PAR_DIST\\s+([-+0-9.eE]+)\\s+([-+0-9.eE]+)\\s+(\\d+)\\b"),
+        QRegularExpression::CaseInsensitiveOption);
+    const auto distributed = distributedExpression.match(axisBody);
+    if (distributed.hasMatch()) {
+        bool startOk = false;
+        bool stepOk = false;
+        const double start = distributed.captured(1).toDouble(&startOk);
+        const double step = distributed.captured(2).toDouble(&stepOk);
+        const int count = distributed.captured(3).toInt();
+        if (!startOk || !stepOk || count <= 0 || count > 255
+            || (count > 1 && qFuzzyIsNull(step)))
+            return {};
+        coordinates.reserve(count);
+        for (int index = 0; index < count; ++index) {
+            double coordinate = 0.0;
+            if (!applyConversion(start + step * index, conversion.scale,
+                                 conversion.offset, conversion.reciprocal,
+                                 conversion.numerator, conversion.denominator,
+                                 &coordinate))
+                return {};
+            coordinates.append(coordinate);
+        }
+        return coordinates;
+    }
+
+    const QRegularExpression listExpression(
+        QStringLiteral("\\bFIX_AXIS_PAR_LIST\\s+([^\\r\\n]+)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const auto listMatch = listExpression.match(axisBody);
+    if (!listMatch.hasMatch())
+        return {};
+    const QStringList tokens = listMatch.captured(1).split(
+        QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+    if (tokens.isEmpty() || tokens.size() > 255)
+        return {};
+    coordinates.reserve(tokens.size());
+    for (const QString &token : tokens) {
+        bool ok = false;
+        const double value = token.toDouble(&ok);
+        if (!ok)
+            return {};
+        double coordinate = 0.0;
+        if (!applyConversion(value, conversion.scale, conversion.offset,
+                             conversion.reciprocal, conversion.numerator,
+                             conversion.denominator, &coordinate))
+            return {};
+        coordinates.append(coordinate);
+    }
+    return coordinates;
+}
+
 }
 
 MapReadResult CalibrationMapReader::readJ7(const QString &path)
@@ -197,6 +456,8 @@ MapReadResult CalibrationMapReader::readJ7(const QString &path)
             calibration.name = name;
             calibration.identifier = QStringLiteral("J7_%1").arg(recordIndex);
             calibration.j7RecordIndex = recordIndex;
+            calibration.cteIdentifier = readU32(data, payloadOffset);
+            calibration.hasCteIdentifier = true;
             calibration.recordKind = CalibrationRecordKind::Flags;
             calibration.columns = 4;
             calibration.rows = 0;
@@ -232,6 +493,10 @@ MapReadResult CalibrationMapReader::readJ7(const QString &path)
             calibration.name = name;
             calibration.identifier = QStringLiteral("J7_%1").arg(recordIndex);
             calibration.j7RecordIndex = recordIndex;
+            if (payloadLength >= 4) {
+                calibration.cteIdentifier = readU32(data, payloadOffset);
+                calibration.hasCteIdentifier = true;
+            }
             calibration.recordKind = CalibrationRecordKind::Identification;
             calibration.valuesEditable = false;
             for (const auto &folder : folders)
@@ -307,6 +572,8 @@ MapReadResult CalibrationMapReader::readJ7(const QString &path)
         calibration.name = name;
         calibration.identifier = QStringLiteral("J7_%1").arg(recordIndex);
         calibration.j7RecordIndex = recordIndex;
+        calibration.cteIdentifier = readU32(data, payloadOffset);
+        calibration.hasCteIdentifier = true;
         calibration.targetAddress = readU32(data, payloadOffset + 4);
         if (!openOltProfile)
             calibration.targetAddress ^= kJ7AddressXor;
@@ -314,14 +581,23 @@ MapReadResult CalibrationMapReader::readJ7(const QString &path)
             calibration.path.append(folder.second);
 
         const int valueOffset = payloadOffset + (openOltProfile ? 12 : 16);
+        int valueConversionOffset = -1;
         if (kind == 3) {
             if (valueOffset + 34 > payloadEnd) {
                 result.error = QStringLiteral("У scalar-записи отсутствует тип данных.");
                 return result;
             }
+            int cursor = valueOffset;
+            if (!readFixedString(data, &cursor, 16, &calibration.valueAxisLabel,
+                                 &recordError, payloadEnd)) {
+                result.error = QStringLiteral("Некорректная единица scalar-записи CTM.");
+                return result;
+            }
+            calibration.valueUnit = calibration.valueAxisLabel;
             calibration.rows = 1;
             calibration.columns = 1;
-            calibration.j7ConstType = byteAt(data, valueOffset + 33);
+            calibration.j7ConstType = byteAt(data, cursor + 16);
+            valueConversionOffset = cursor + 18;
         } else {
             int cursor = valueOffset;
             QString firstAxisLabel;
@@ -333,40 +609,92 @@ MapReadResult CalibrationMapReader::readJ7(const QString &path)
             }
             calibration.xAxisLabel = firstAxisLabel;
             calibration.valueAxisLabel = valueAxisLabel;
+            calibration.xAxisUnit = firstAxisLabel;
+            calibration.valueUnit = valueAxisLabel;
             if (kind == 1) {
-                QString ignored;
-                if (!readFixedString(data, &cursor, 255, &ignored, &recordError, payloadEnd)
+                if (!readFixedString(data, &cursor, 255, &calibration.xAxisReference,
+                                     &recordError, payloadEnd)
                     || cursor + 2 > payloadEnd) {
                     result.error = QStringLiteral("Некорректная 1D-карта CTM.");
                     return result;
                 }
                 calibration.columns = readU16(data, cursor);
                 calibration.rows = 1;
+                double xStart = 0.0;
+                double xEnd = 0.0;
+                if (readF64(data, cursor + 4, &xStart)
+                    && readF64(data, cursor + 12, &xEnd))
+                    calibration.xAxisValues = uniformAxis(xStart, xEnd,
+                                                          calibration.columns);
                 const int constPosition = cursor + 38;
                 if (constPosition >= payloadEnd) {
                     result.error = QStringLiteral("У 1D-карты отсутствует тип данных.");
                     return result;
                 }
                 calibration.j7ConstType = byteAt(data, constPosition);
+                valueConversionOffset = constPosition + 4;
             } else {
                 QString yAxisLabel;
-                QString ignored;
                 if (!readFixedString(data, &cursor, 32, &yAxisLabel, &recordError, payloadEnd)
-                    || !readFixedString(data, &cursor, 255, &ignored, &recordError, payloadEnd)
-                    || !readFixedString(data, &cursor, 255, &ignored, &recordError, payloadEnd)
+                    || !readFixedString(data, &cursor, 255, &calibration.xAxisReference,
+                                        &recordError, payloadEnd)
+                    || !readFixedString(data, &cursor, 255, &calibration.yAxisReference,
+                                        &recordError, payloadEnd)
                     || cursor + 5 > payloadEnd) {
                     result.error = QStringLiteral("Некорректная 2D-карта CTM.");
                     return result;
                 }
                 calibration.yAxisLabel = yAxisLabel;
+                calibration.yAxisUnit = yAxisLabel;
                 calibration.columns = readU16(data, cursor);
                 calibration.rows = byteAt(data, cursor + 4);
+                double xStart = 0.0;
+                double xEnd = 0.0;
+                double yStart = 0.0;
+                double yEnd = 0.0;
+                if (readF64(data, cursor + 5, &xStart)
+                    && readF64(data, cursor + 13, &xEnd))
+                    calibration.xAxisValues = uniformAxis(xStart, xEnd,
+                                                          calibration.columns);
+                if (readF64(data, cursor + 39, &yStart)
+                    && readF64(data, cursor + 47, &yEnd))
+                    calibration.yAxisValues = uniformAxis(yStart, yEnd,
+                                                          calibration.rows);
                 const int constPosition = cursor + 5 + 16 + 1 + 16 + 1 + 16 + 1;
                 if (constPosition >= payloadEnd) {
                     result.error = QStringLiteral("У 2D-карты отсутствует тип данных.");
                     return result;
                 }
                 calibration.j7ConstType = byteAt(data, constPosition);
+                valueConversionOffset = constPosition + 5;
+            }
+        }
+
+        if (valueConversionOffset >= 0
+            && valueConversionOffset + 5 * static_cast<int>(sizeof(double)) <= payloadEnd) {
+            double conversion[5]{};
+            bool valid = true;
+            for (int index = 0; index < 5; ++index)
+                valid = readF64(data, valueConversionOffset
+                                    + index * static_cast<int>(sizeof(double)),
+                                &conversion[index]) && valid;
+            const double divisor = conversion[0];
+            const double offset = conversion[1];
+            const double reciprocalNumerator = conversion[2];
+            const double scale = conversion[3];
+            const double rawOffset = conversion[4];
+            if (valid && divisor != 0.0 && reciprocalNumerator != 0.0) {
+                calibration.valueConversionKnown = true;
+                calibration.valueConversionReciprocal = true;
+                calibration.valueConversionNumerator = reciprocalNumerator;
+                calibration.valueConversionDenominator = divisor;
+            } else if (valid && divisor != 0.0 && reciprocalNumerator == 0.0
+                       && scale != 0.0) {
+                calibration.valueScale = scale / divisor;
+                calibration.valueOffset = -rawOffset * calibration.valueScale - offset;
+                calibration.valueConversionKnown = std::isfinite(calibration.valueScale)
+                    && std::isfinite(calibration.valueOffset)
+                    && calibration.valueScale != 0.0;
             }
         }
 
@@ -440,16 +768,68 @@ MapReadResult CalibrationMapReader::readA2l(const QString &path)
         }
     }
 
+    QHash<QString, ValueConversion> conversions;
+    const QRegularExpression conversionExpression(
+        QStringLiteral("/begin\\s+COMPU_METHOD\\s+(\\S+)\\s+\"(?:\\\\.|[^\"])*\"\\s+"
+                       "(IDENTICAL|RAT_FUNC)\\s+\\S+\\s+\"((?:\\\\.|[^\"])*)\""
+                       "(.*?)/end\\s+COMPU_METHOD"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::DotMatchesEverythingOption);
+    const QRegularExpression coefficientsExpression(
+        QStringLiteral("\\bCOEFFS\\s+([-+0-9.eE]+)\\s+([-+0-9.eE]+)\\s+"
+                       "([-+0-9.eE]+)\\s+([-+0-9.eE]+)\\s+([-+0-9.eE]+)\\s+"
+                       "([-+0-9.eE]+)\\b"), QRegularExpression::CaseInsensitiveOption);
+    auto conversionMatches = conversionExpression.globalMatch(text);
+    while (conversionMatches.hasNext()) {
+        const auto match = conversionMatches.next();
+        ValueConversion conversion;
+        conversion.unit = unescapeA2lString(match.captured(3));
+        const QString type = match.captured(2).toUpper();
+        if (type == QLatin1String("IDENTICAL")) {
+            conversion.known = true;
+        } else {
+            const auto coefficients = coefficientsExpression.match(match.captured(4));
+            if (coefficients.hasMatch()) {
+                double values[6]{};
+                bool valid = true;
+                for (int index = 0; index < 6; ++index) {
+                    bool ok = false;
+                    values[index] = coefficients.captured(index + 1).toDouble(&ok);
+                    valid = valid && ok;
+                }
+                if (valid && qFuzzyIsNull(values[0]) && qFuzzyIsNull(values[3])
+                    && qFuzzyIsNull(values[4]) && !qFuzzyIsNull(values[5])) {
+                    conversion.scale = values[1] / values[5];
+                    conversion.offset = values[2] / values[5];
+                    conversion.known = std::isfinite(conversion.scale)
+                        && std::isfinite(conversion.offset);
+                } else if (valid && qFuzzyIsNull(values[0])
+                           && qFuzzyIsNull(values[1]) && qFuzzyIsNull(values[3])
+                           && qFuzzyIsNull(values[5]) && !qFuzzyIsNull(values[2])
+                           && !qFuzzyIsNull(values[4])) {
+                    conversion.reciprocal = true;
+                    conversion.numerator = values[2];
+                    conversion.denominator = values[4];
+                    conversion.known = true;
+                }
+            }
+        }
+        conversions.insert(match.captured(1), conversion);
+    }
+
     const bool bigEndian = QRegularExpression(
         QStringLiteral("\\bBYTE_ORDER\\s+MSB_FIRST\\b"),
         QRegularExpression::CaseInsensitiveOption).match(text).hasMatch();
     const QRegularExpression characteristicExpression(
         QStringLiteral("/begin\\s+CHARACTERISTIC\\s+(\\S+)\\s+\"((?:\\\\.|[^\"])*)\"\\s+"
-                       "(VALUE|CURVE|MAP)\\s+(0x[0-9A-Fa-f]+|[0-9]+)\\s+(\\S+)"),
+                       "(VALUE|CURVE|MAP)\\s+(0x[0-9A-Fa-f]+|[0-9]+)\\s+(\\S+)\\s+"
+                       "\\S+\\s+(\\S+)"),
         QRegularExpression::CaseInsensitiveOption);
     const QRegularExpression axisPointsExpression(
         QStringLiteral("\\bFIX_AXIS_PAR_DIST\\s+[-+0-9.eE]+\\s+[-+0-9.eE]+\\s+(\\d+)\\b"),
         QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression axisBlockExpression(
+        QStringLiteral("/begin\\s+AXIS_DESCR\\b(.*?)/end\\s+AXIS_DESCR"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::DotMatchesEverythingOption);
     const QRegularExpression bitMaskExpression(
         QStringLiteral("\\bBIT_MASK\\s+(0x[0-9A-Fa-f]+|[0-9]+)\\b"),
         QRegularExpression::CaseInsensitiveOption);
@@ -492,6 +872,14 @@ MapReadResult CalibrationMapReader::readA2l(const QString &path)
         calibration.storage = layouts.value(recordLayout);
         calibration.hasA2lType = calibration.storage != StorageKind::Unknown;
         calibration.valuesEditable = calibration.hasA2lType;
+        const ValueConversion valueConversion = conversions.value(match.captured(6));
+        calibration.valueUnit = valueConversion.unit;
+        calibration.valueScale = valueConversion.scale;
+        calibration.valueOffset = valueConversion.offset;
+        calibration.valueConversionKnown = valueConversion.known;
+        calibration.valueConversionReciprocal = valueConversion.reciprocal;
+        calibration.valueConversionNumerator = valueConversion.numerator;
+        calibration.valueConversionDenominator = valueConversion.denominator;
         if (bitMaskExpression.match(body).hasMatch()) {
             calibration.valuesEditable = false;
             result.warnings.append(QStringLiteral(
@@ -510,18 +898,51 @@ MapReadResult CalibrationMapReader::readA2l(const QString &path)
 
         if (kind == QLatin1String("CURVE") || kind == QLatin1String("MAP")) {
             QVector<int> axes;
-            auto axisMatches = axisPointsExpression.globalMatch(body);
-            while (axisMatches.hasNext())
-                axes.append(axisMatches.next().captured(1).toInt());
+            QVector<QVector<double>> coordinates;
+            auto axisMatches = axisBlockExpression.globalMatch(body);
+            while (axisMatches.hasNext()) {
+                const QString axisBody = axisMatches.next().captured(1);
+                const auto pointMatch = axisPointsExpression.match(axisBody);
+                if (pointMatch.hasMatch())
+                    axes.append(pointMatch.captured(1).toInt());
+                else {
+                    const QRegularExpression listCountExpression(
+                        QStringLiteral("\\bFIX_AXIS_PAR_LIST\\s+([^\\r\\n]+)"),
+                        QRegularExpression::CaseInsensitiveOption);
+                    const auto listMatch = listCountExpression.match(axisBody);
+                    const int count = listMatch.hasMatch()
+                        ? listMatch.captured(1).split(
+                            QRegularExpression(QStringLiteral("\\s+")),
+                            Qt::SkipEmptyParts).size() : 0;
+                    axes.append(count);
+                }
+                QString axisUnit;
+                QString axisReference;
+                coordinates.append(readAxisCoordinates(axisBody, conversions,
+                                                        &axisUnit, &axisReference));
+                if (axes.size() == 1) {
+                    calibration.xAxisUnit = axisUnit;
+                    calibration.xAxisReference = axisReference;
+                } else if (axes.size() == 2) {
+                    calibration.yAxisUnit = axisUnit;
+                    calibration.yAxisReference = axisReference;
+                }
+            }
             if (axes.isEmpty() || (kind == QLatin1String("MAP") && axes.size() < 2)) {
                 result.warnings.append(QStringLiteral("У %1 отсутствуют размеры осей.").arg(identifier));
                 calibration.valuesEditable = false;
             } else if (kind == QLatin1String("CURVE")) {
                 calibration.rows = 1;
                 calibration.columns = axes.at(0);
+                if (!coordinates.isEmpty() && coordinates.at(0).size() == calibration.columns)
+                    calibration.xAxisValues = coordinates.at(0);
             } else {
                 calibration.columns = axes.at(0);
                 calibration.rows = axes.at(1);
+                if (coordinates.size() > 0 && coordinates.at(0).size() == calibration.columns)
+                    calibration.xAxisValues = coordinates.at(0);
+                if (coordinates.size() > 1 && coordinates.at(1).size() == calibration.rows)
+                    calibration.yAxisValues = coordinates.at(1);
             }
         }
         if (calibration.rows <= 0 || calibration.columns <= 0
@@ -539,6 +960,23 @@ MapReadResult CalibrationMapReader::readA2l(const QString &path)
     if (result.calibrations.isEmpty())
         result.error = QStringLiteral("В A2L не найдены поддерживаемые CHARACTERISTIC.");
     return result;
+}
+
+void CalibrationMapReader::resolveRuntimeAxes(QVector<Calibration> &calibrations,
+                                              const QByteArray &binary)
+{
+    for (Calibration &calibration : calibrations) {
+        if (!usableAxis(calibration.xAxisValues, calibration.columns)) {
+            calibration.xAxisValues.clear();
+            calibration.xAxisValues = runtimeAxis(
+                calibration.xAxisReference, calibration.columns, binary);
+        }
+        if (!usableAxis(calibration.yAxisValues, calibration.rows)) {
+            calibration.yAxisValues.clear();
+            calibration.yAxisValues = runtimeAxis(
+                calibration.yAxisReference, calibration.rows, binary);
+        }
+    }
 }
 
 }
